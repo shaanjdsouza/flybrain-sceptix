@@ -382,6 +382,39 @@ def build_path_subset(groups_df, id_col, edges, n_per_group, min_syn, mn_per_leg
     return sub, sub_edges
 
 
+
+def add_inferred_kc_mbon(sub, sub_edges, edges, groups_df, id_col, w=1.0):
+    """Fill in the weak KC->MBON synapses the thresholded edge list drops (pairs of 1-2 synapses).
+    Rule (data-driven, no hand-written anatomy): for each MBON in the subset, find which
+    (KC sub_class, KC soma side) combinations make REAL edges onto it anywhere in the full
+    connectome. Every subset KC of such a combination that has no real edge to that MBON gets an
+    edge of `w` synapses, flagged inferred=1. Real edges stay inferred=0. Rationale: all KCs of a
+    class run through every compartment of their lobe, so an MBON sampling e.g. gamma KCs
+    contacts (weakly) most gamma KCs."""
+    kc_all = groups_df[groups_df.group == "KC"]
+    cls = dict(zip(kc_all[id_col], kc_all.get("sub_class", pd.Series("", index=kc_all.index)).fillna("?")))
+    side = dict(zip(kc_all[id_col], kc_all.get("soma_side", pd.Series("", index=kc_all.index)).fillna("?")))
+    mb_sub = list(sub.loc[sub.group == "MBON", id_col])
+    kc_sub = sub.loc[sub.group == "KC", id_col]
+    real = edges[edges.pre.isin(cls.keys()) & edges.post.isin(mb_sub)]
+    combos = (real.assign(c=real.pre.map(cls), s=real.pre.map(side))
+              .groupby("post").apply(lambda d: set(zip(d.c, d.s))).to_dict())
+    have = set(zip(sub_edges.pre, sub_edges.post))
+    rows = []
+    for m in mb_sub:
+        ok = combos.get(m, set())
+        for k in kc_sub:
+            if (cls.get(k), side.get(k)) in ok and (k, m) not in have:
+                rows.append((k, m, w))
+    out = sub_edges.copy()
+    out["inferred"] = 0
+    inf = pd.DataFrame(rows, columns=["pre", "post", "syn"]); inf["inferred"] = 1
+    n_real = int(sub_edges[sub_edges.pre.isin(kc_sub) & sub_edges.post.isin(mb_sub)].shape[0])
+    print(f"\nKC->MBON: {n_real} real edges in subset, {len(inf)} inferred weak edges added "
+          f"(w={w}); MBONs with no KC class info: {sum(m not in combos for m in mb_sub)}")
+    return pd.concat([out, inf], ignore_index=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--meta", required=True, help="BANC v888 meta file (.parquet/.feather/.csv)")
@@ -395,6 +428,9 @@ def main():
     ap.add_argument("--premotor-nt", default=None,
                     help="with --path-consistent, keep only premotors of this NT (e.g. ach). A modelling choice: "
                          "real leg premotors are mostly GABAergic, which a summed-rate model turns into MN silencing")
+    ap.add_argument("--infer-kc-mbon", type=float, default=0.0,
+                    help="add weak KC->MBON edges (this many synapses each, e.g. 1) for KC classes that "
+                         "really contact each MBON; fixes the >=3-synapse cutoff of the edge file. 0 = off")
     ap.add_argument("--n-kc", type=int, default=150, help="KCs kept with --path-consistent")
     ap.add_argument("--n-mbon", type=int, default=None, help="MBONs kept with --path-consistent")
     ap.add_argument("--inspect", action="store_true", help="just print columns & label values")
@@ -440,6 +476,8 @@ def main():
                                            args.mn_per_leg, args.n_kc, args.n_mbon, pm_ok)
     else:
         sub, sub_edges = build_test_subset(groups_df, id_col, edges, args.n_per_group, args.min_syn, args.mn_per_leg)
+    if args.infer_kc_mbon > 0 and sub_edges is not None:
+        sub_edges = add_inferred_kc_mbon(sub, sub_edges, edges, groups_df, id_col, args.infer_kc_mbon)
     sub.to_csv(out / "test_subset.csv", index=False)
     print(f"\nTest subset: {len(sub)} neurons")
     print(sub.group.value_counts().to_string())

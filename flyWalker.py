@@ -122,7 +122,7 @@ def _nt_sign(nt): #in flybrain each neuron sends signals to other this done whic
 
 
 class FlyNet:
-    def __init__(self, subset_csv, edges_csv, neurons_csv=None, gain=1.5, tau=0.03, norm_floor=None, eta=0.0, bias=0.0, seed=0, verbose=True, all_exc=False, feedforward=True, stim="ORN"):
+    def __init__(self, subset_csv, edges_csv, neurons_csv=None, gain=1.5, tau=0.03, norm_floor=None, eta=0.0, bias=0.0, seed=0, verbose=True, all_exc=False, feedforward=True, stim="ORN", kc_sparsity=0.0):
         #gain is to applifies the signal since i chose fraction of the brain, why : signals fades with each layer
         #tau is speed of signals 
         #bias baseline or idle activity
@@ -198,6 +198,11 @@ class FlyNet:
         self.orn = self.groups.get(stim, np.array([], dtype=int))   # where the "odor" input is injected
         self.orn_sens = rng.uniform(0.3, 1.0, len(self.orn))
         self.dan = dan
+        # APL-like global inhibition of Kenyon cells: only the top `kc_sparsity` fraction of KCs
+        # (by input) stay active. Real KCs are ~5-10% active per odor; without this the KC code is
+        # dense and dopamine learning spreads to every odor. 0 = off (old behaviour).
+        self.kc = self.groups.get("KC", np.array([], dtype=int))
+        self.kc_sparsity = kc_sparsity
         self.I = np.zeros(self.n)
         self.r = np.zeros(self.n)
         self.odor, self.punish = 0.0, 0.0
@@ -226,7 +231,11 @@ class FlyNet:
             ext[self.orn] = 0.05 + self.odor * self.orn_sens
         if len(self.dan):
             ext[self.dan] = self.bias + self.punish
-        target = np.clip(self.W @ self.r + ext, 0.0, 1.0)
+        target = self.W @ self.r + ext
+        if self.kc_sparsity > 0 and len(self.kc):
+            x = target[self.kc]
+            target[self.kc] = x - np.quantile(x, 1.0 - self.kc_sparsity)   # APL threshold
+        target = np.clip(target, 0.0, 1.0)
         self.r += dt / self.tau * (target - self.r)
         if self.eta > 0 and self.punish > 0:      # dopamine-gated KC->MBON depression
             dop = self.Dn @ self.r
@@ -251,7 +260,7 @@ class FlyNet:
                 self.r[:] = 0
                 for _ in range(int(0.4 / dt)):
                     self.step(dt)
-                rate = float(self.r[idx].mean())
+                rate = self._stage_rate(g, idx)
                 if 0.8 * target <= rate <= 1.25 * target:
                     break
                 f = np.clip(target / max(rate, 0.01), 0.25, 4.0)
@@ -262,12 +271,21 @@ class FlyNet:
             self.r[:] = 0
             for _ in range(int(0.4 / dt)):
                 self.step(dt)
-            if float(self.r[idx].mean()) < 0.5 * target:
+            if self._stage_rate(g, idx) < 0.5 * target:
                 stuck.append(g)
             scales[g] = float(total)
         self.set_odor(0.0)
         self.r[:] = 0
         return scales, stuck
+
+    def _stage_rate(self, g, idx):
+        """Stage activity for gain matching. With a sparse KC code only the active KCs count
+        (the mean over all KCs can never reach the target when only ~10% may fire)."""
+        x = self.r[idx]
+        if g == "KC" and self.kc_sparsity > 0:
+            k = max(1, int(round(self.kc_sparsity * len(x))))
+            return float(np.sort(x)[-k:].mean())
+        return float(x.mean())
 
     def mn_rate(self):
         return float(self.r[self.mn_all].mean()) if len(self.mn_all) else 0.0
@@ -324,7 +342,7 @@ def autotune(args, dt):
         for gain in [1.5, 3.0, 5.0, 8.0]:
             for bias in [0.0, 0.05, 0.1, 0.2]:
                 net = FlyNet(args.subset, args.edges, args.neurons, gain=gain, tau=args.tau,
-                             norm_floor=floor, bias=bias, verbose=False)
+                             norm_floor=floor, bias=bias, verbose=False, kc_sparsity=args.kc_sparsity)
                 base, odor, g_base, g_odor = net.calibrate(dt)
                 span = odor - base
                 # prefer a big MN response that is not saturated already at rest
@@ -363,7 +381,7 @@ def run(args):
         net = FlyNet(args.subset, args.edges, args.neurons, gain=args.gain, tau=args.tau,
                      norm_floor=args.norm_floor, eta=args.eta, bias=args.bias,
                      all_exc=args.all_excitatory, feedforward=not args.allow_recurrent,
-                     stim=args.stimulate)
+                     stim=args.stimulate, kc_sparsity=args.kc_sparsity)
         if args.match_gains:
             scales, stuck = net.match_layer_gains(dt)
             print("\nPer-stage synaptic gain applied (x):",
@@ -471,6 +489,8 @@ if __name__ == "__main__":
     ap.add_argument("--eta", type=float, default=0.0, help="dopamine-gated KC->MBON plasticity rate (0 = off)")
     ap.add_argument("--punish-start", type=float, default=-1, help="DAN (punishment) pulse window start (s); needs --eta > 0")
     ap.add_argument("--punish-end", type=float, default=-1)
+    ap.add_argument("--kc-sparsity", type=float, default=0.0,
+                    help="APL-like KC inhibition: fraction of KCs left active (e.g. 0.1). Needed for odor-specific learning")
     ap.add_argument("--match-gains", action="store_true",
                     help="rescale each stage's synapses so the odor signal reaches every stage (recommended)")
     ap.add_argument("--stimulate", default="ORN", choices=["ORN", "KC", "MBON", "DN", "VNC_premotor"],
