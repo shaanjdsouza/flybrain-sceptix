@@ -296,6 +296,92 @@ def build_test_subset(groups_df, id_col, edges, n_per_group, min_syn, mn_per_leg
     return sub, sub_edges
 
 
+def cover_sources(e, src_ids, tgt_ids, k_per_target, n_max=None):
+    """Balanced upstream pick: for EACH target take its k strongest inputs from src_ids,
+    so every chosen downstream neuron keeps real input (a global top-N tends to pile all
+    sources onto 2-3 targets, e.g. all ORNs onto one glomerulus' PNs)."""
+    sel = e[e.pre.isin(src_ids) & e.post.isin(tgt_ids)]
+    if sel.empty:
+        return set()
+    top = sel.sort_values("syn", ascending=False).groupby("post").head(k_per_target)
+    score = top.groupby("pre").syn.sum().sort_values(ascending=False)
+    return set(score.index[:n_max] if n_max else score.index)
+
+
+def build_path_subset(groups_df, id_col, edges, n_per_group, min_syn, mn_per_leg=5,
+                      n_kc=150, n_mbon=None, premotor_allowed=None):
+    """Path-consistent subset: every stage is chosen so that the stage above can reach it.
+    Downstream (MN, premotor, relay, DN) as in build_test_subset; upstream picks MBONs that
+    BOTH get KC input and project to relay/DN, then covers KC->MBON, PN->KC, ORN->PN per target."""
+    ids_by_group = {g: set(d[id_col]) for g, d in groups_df.groupby("group")}
+    e = edges[edges.syn >= min_syn]
+    n_mbon = n_mbon or n_per_group
+    def top_sources(src, tgt, n):
+        sel = e[e.pre.isin(src) & e.post.isin(tgt)]
+        return set(sel.groupby("pre").syn.sum().nlargest(n).index)
+    def top_targets(src, tgt, n):
+        sel = e[e.pre.isin(src) & e.post.isin(tgt)]
+        return set(sel.groupby("post").syn.sum().nlargest(n).index)
+
+    chosen = {}
+    chosen["MN_leg"] = pick_motor_neurons(groups_df, id_col, edges, mn_per_leg, min_syn)
+    pre_motor_all = set(e[e.post.isin(chosen["MN_leg"])].groupby("pre").syn.sum()
+                        .nlargest(n_per_group * 2).index) - chosen["MN_leg"]
+    dn_pool = top_sources(ids_by_group.get("DN", set()), pre_motor_all | chosen["MN_leg"], n_per_group * 5)
+    in_groups = set(groups_df[id_col])
+    mb_ids = ids_by_group.get("MBON", set())
+    kc_ids = ids_by_group.get("KC", set())
+
+    # MBONs scored by (KC input) x (output to DN pool, direct or via any 1-hop interneuron)
+    kc_in = e[e.pre.isin(kc_ids) & e.post.isin(mb_ids)].groupby("post").syn.sum()
+    to_dn = e[e.post.isin(dn_pool)].groupby("pre").syn.sum()
+    from_mb = e[e.pre.isin(mb_ids)]
+    mb_out = (from_mb.assign(w=from_mb.post.map(to_dn).fillna(0) + from_mb.post.isin(dn_pool) * 50)
+              .assign(w=lambda d: (d.syn * d.w) ** 0.5).groupby("pre").w.sum())
+    score = (kc_in.reindex(list(mb_ids)).fillna(0) * mb_out.reindex(list(mb_ids)).fillna(0)) ** 0.5
+    chosen["MBON"] = set(score[score > 0].nlargest(n_mbon).index)
+
+    # relays: receive from the CHOSEN MBONs and feed the DN pool
+    fm = e[e.pre.isin(chosen["MBON"])].groupby("post").syn.sum()
+    both = fm.index.intersection(to_dn.index).difference(list(in_groups))
+    chosen["relay"] = set(((fm[both] * to_dn[both]) ** 0.5).nlargest(n_per_group).index)
+    chosen["DN"] = top_targets(chosen["MBON"] | chosen["relay"], dn_pool, n_per_group)
+    # premotors: must be DRIVEN by the chosen DNs (not just strong onto MNs), covering every MN
+    dn_tgt = set(e[e.pre.isin(chosen["DN"])].post) - in_groups
+    if premotor_allowed is not None:
+        dn_tgt &= premotor_allowed
+    pm_path = cover_sources(e, dn_tgt, chosen["MN_leg"], 3, n_per_group * 2)
+    if pm_path:
+        pre_motor_all = pm_path
+
+    # KCs: cover each MBON's KC input, but only KCs that themselves get PN input
+    pn_ids = ids_by_group.get("AL_PN", set())
+    kc_with_pn = set(e[e.pre.isin(pn_ids) & e.post.isin(kc_ids)].post)
+    k = max(3, n_kc // max(1, len(chosen["MBON"])))
+    chosen["KC"] = cover_sources(e, kc_with_pn, chosen["MBON"], k, n_kc)
+    chosen["AL_PN"] = cover_sources(e, pn_ids, chosen["KC"], 3, n_per_group * 2)
+    chosen["ORN"] = cover_sources(e, ids_by_group.get("ORN", set()), chosen["AL_PN"], 3, None)
+    chosen["DAN"] = top_sources(ids_by_group.get("DAN", set()), chosen["MBON"], n_per_group)
+    chosen["AL_LN"] = top_sources(ids_by_group.get("AL_LN", set()), chosen["AL_PN"] | chosen["ORN"], n_per_group)
+
+    keep = set().union(*[v for g, v in chosen.items() if g not in ("relay",)])
+    sub = groups_df[groups_df[id_col].isin(keep)].copy()
+    rl = pd.DataFrame({id_col: sorted(chosen["relay"] - set(sub[id_col]))}); rl["group"] = "relay"
+    pm = pd.DataFrame({id_col: sorted(pre_motor_all - keep - chosen["relay"])}); pm["group"] = "VNC_premotor"
+    sub = pd.concat([sub, rl, pm], ignore_index=True)
+    all_ids = set(sub[id_col])
+    sub_edges = edges[edges.pre.isin(all_ids) & edges.post.isin(all_ids) & (edges.syn >= min_syn)]
+
+    # report forward reachability from ORNs, stage by stage
+    g = dict(zip(sub[id_col], sub.group)); reached = set(sub[sub.group == "ORN"][id_col])
+    print("\nForward reach from ORNs (feed-forward stages):")
+    for st in ["AL_PN", "KC", "MBON", "relay", "DN", "VNC_premotor", "MN_leg"]:
+        r = set(sub_edges[sub_edges.pre.isin(reached) & sub_edges.post.map(g).eq(st)].post)
+        reached |= r
+        print(f"  {st:13s} {len(r):4d} / {(sub.group == st).sum()}")
+    return sub, sub_edges
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--meta", required=True, help="BANC v888 meta file (.parquet/.feather/.csv)")
@@ -304,6 +390,13 @@ def main():
     ap.add_argument("--n-per-group", type=int, default=20)
     ap.add_argument("--mn-per-leg", type=int, default=5, help="leg motor neurons kept per leg (6 legs)")
     ap.add_argument("--min-syn", type=int, default=5, help="min synapses for an edge to count")
+    ap.add_argument("--path-consistent", action="store_true",
+                    help="pick each stage so the stage above actually reaches it (recommended)")
+    ap.add_argument("--premotor-nt", default=None,
+                    help="with --path-consistent, keep only premotors of this NT (e.g. ach). A modelling choice: "
+                         "real leg premotors are mostly GABAergic, which a summed-rate model turns into MN silencing")
+    ap.add_argument("--n-kc", type=int, default=150, help="KCs kept with --path-consistent")
+    ap.add_argument("--n-mbon", type=int, default=None, help="MBONs kept with --path-consistent")
     ap.add_argument("--inspect", action="store_true", help="just print columns & label values")
     args = ap.parse_args()
 
@@ -334,7 +427,19 @@ def main():
             print("(!) Low overlap: this edgelist is probably from a different dataset/version "
                   "than neurons.csv (e.g. FlyWire FAFB vs BANC). Connectivity will be unreliable.")
 
-    sub, sub_edges = build_test_subset(groups_df, id_col, edges, args.n_per_group, args.min_syn, args.mn_per_leg)
+    pm_ok = None
+    if args.premotor_nt:
+        ntc = [c for c in ("verified_nt_type", "predicted_nt_type") if c in meta.columns]
+        nt = meta[ntc[0]].copy()
+        for c in ntc[1:]:
+            nt = nt.fillna(meta[c])
+        pm_ok = set(meta.loc[nt.fillna("").astype(str).str.lower().str.contains(args.premotor_nt.lower()), id_col])
+        print(f"Premotors restricted to NT '{args.premotor_nt}': {len(pm_ok):,} candidates")
+    if args.path_consistent and edges is not None:
+        sub, sub_edges = build_path_subset(groups_df, id_col, edges, args.n_per_group, args.min_syn,
+                                           args.mn_per_leg, args.n_kc, args.n_mbon, pm_ok)
+    else:
+        sub, sub_edges = build_test_subset(groups_df, id_col, edges, args.n_per_group, args.min_syn, args.mn_per_leg)
     sub.to_csv(out / "test_subset.csv", index=False)
     print(f"\nTest subset: {len(sub)} neurons")
     print(sub.group.value_counts().to_string())
